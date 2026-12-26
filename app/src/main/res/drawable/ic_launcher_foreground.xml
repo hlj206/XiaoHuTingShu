@@ -1,0 +1,64 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 耳机头梁 -->
+    <path
+        android:pathData="M26,56 C26,34 38,22 54,22 C70,22 82,34 82,56"
+        android:strokeWidth="4.5"
+        android:strokeColor="#2E3A59"
+        android:strokeLineCap="round" />
+
+    <!-- 左耳与右耳 -->
+    <path
+        android:fillColor="#F58220"
+        android:pathData="M30,35 C30,27 40,25 43,32 C38,34 34,37 30,35 Z" />
+    <path
+        android:fillColor="#F58220"
+        android:pathData="M78,35 C78,27 68,25 65,32 C70,34 74,37 78,35 Z" />
+
+    <!-- 小虎头部轮廓 -->
+    <path
+        android:fillColor="#FF9632"
+        android:pathData="M54,30 C69,30 80,41 80,55 C80,70 69,80 54,80 C39,80 28,70 28,55 C28,41 39,30 54,30 Z" />
+
+    <!-- 额头王字花纹 -->
+    <path
+        android:pathData="M48,37 L60,37 M49,42 L59,42 M54,34 L54,45"
+        android:strokeWidth="2.4"
+        android:strokeColor="#5A2A08"
+        android:strokeLineCap="round" />
+
+    <!-- 白色脸颊下巴 -->
+    <path
+        android:fillColor="#FFF8F0"
+        android:pathData="M54,58 C64,58 72,64 72,71 C72,77 64,80 54,80 C44,80 36,77 36,71 C36,64 44,58 54,58 Z" />
+
+    <!-- 眼睛 -->
+    <path
+        android:fillColor="#2E221A"
+        android:pathData="M43,53 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#2E221A"
+        android:pathData="M65,53 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+
+    <!-- 鼻子与微笑 -->
+    <path
+        android:fillColor="#5A2A08"
+        android:pathData="M51,61 L57,61 L54,65 Z" />
+    <path
+        android:pathData="M48,68 Q54,73 60,68"
+        android:strokeWidth="2.2"
+        android:strokeColor="#5A2A08"
+        android:strokeLineCap="round" />
+
+    <!-- 耳机耳罩 -->
+    <path
+        android:fillColor="#2E3A59"
+        android:pathData="M21,49 L27,49 C29,49 30,50 30,52 L30,64 C30,66 29,67 27,67 L21,67 C19,67 18,66 18,64 L18,52 C18,50 19,49 21,49 Z" />
+    <path
+        android:fillColor="#2E3A59"
+        android:pathData="M81,49 L87,49 C89,49 90,50 90,52 L90,64 C90,66 89,67 87,67 L81,67 C79,67 78,66 78,64 L78,52 C78,50 79,49 81,49 Z" />
+</vector>

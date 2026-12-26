@@ -1,0 +1,24 @@
+# Gradle & Build
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Local config & signing
+local.properties
+*.jks
+*.keystore
+
+# Built packages (published via GitHub Releases)
+*.apk
+*.ap_
+*.aab
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.log
