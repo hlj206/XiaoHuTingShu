@@ -3,6 +3,7 @@ package com.xiaohu.tingshu.data.repository
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.xiaohu.tingshu.data.local.AnnotationEntity
 import com.xiaohu.tingshu.data.local.AppDatabase
 import com.xiaohu.tingshu.data.local.BookEntity
 import com.xiaohu.tingshu.data.local.BookmarkEntity
@@ -71,6 +72,75 @@ class BookRepository(private val context: Context) {
 
     suspend fun deleteBookmark(bookmark: BookmarkEntity) = withContext(Dispatchers.IO) {
         dao.deleteBookmark(bookmark)
+    }
+
+    // 批注管理
+    fun observeAnnotations(bookId: Long): Flow<List<AnnotationEntity>> = dao.observeAnnotations(bookId)
+
+    suspend fun getAnnotationsForBook(bookId: Long): List<AnnotationEntity> = withContext(Dispatchers.IO) {
+        dao.getAnnotationsForBook(bookId)
+    }
+
+    suspend fun addAnnotation(
+        bookId: Long,
+        chapterIndex: Int,
+        chapterTitle: String,
+        sentenceIndex: Int,
+        quoteText: String,
+        noteContent: String
+    ): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        dao.insertAnnotation(
+            AnnotationEntity(
+                bookId = bookId,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle,
+                sentenceIndex = sentenceIndex,
+                quoteText = quoteText.trim(),
+                noteContent = noteContent.trim(),
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+    }
+
+    suspend fun updateAnnotation(annotation: AnnotationEntity, newNote: String) = withContext(Dispatchers.IO) {
+        dao.updateAnnotation(
+            annotation.copy(
+                noteContent = newNote.trim(),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteAnnotation(annotation: AnnotationEntity) = withContext(Dispatchers.IO) {
+        dao.deleteAnnotation(annotation)
+    }
+
+    /**
+     * 将书籍全部批注格式化为 Markdown（可直接粘贴/导入 Notion、Obsidian、飞书、备忘录等）
+     */
+    fun formatAnnotationsAsMarkdown(bookTitle: String, annotations: List<AnnotationEntity>): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+        val sb = StringBuilder()
+        sb.appendLine("# 《$bookTitle》读书批注")
+        sb.appendLine()
+        sb.appendLine("> 导出自「小虎听书」 · ${sdf.format(java.util.Date())} · 共 ${annotations.size} 条批注")
+        sb.appendLine()
+        val grouped = annotations.groupBy { it.chapterTitle }
+        grouped.forEach { (chapterTitle, items) ->
+            sb.appendLine("## $chapterTitle")
+            sb.appendLine()
+            items.forEachIndexed { idx, item ->
+                sb.appendLine("${idx + 1}. **原文**：")
+                sb.appendLine("   > ${item.quoteText.replace("\n", " ")}")
+                sb.appendLine()
+                sb.appendLine("   **批注**：${item.noteContent}")
+                sb.appendLine("   *记录时间：${sdf.format(java.util.Date(item.updatedAt))}*")
+                sb.appendLine()
+            }
+        }
+        return sb.toString().trimEnd()
     }
 
     suspend fun updateReadingProgress(

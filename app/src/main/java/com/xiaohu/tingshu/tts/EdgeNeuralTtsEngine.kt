@@ -3,7 +3,9 @@ package com.xiaohu.tingshu.tts
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -25,7 +27,7 @@ import kotlin.coroutines.resumeWithException
 
 /**
  * 内置在线拟真语音引擎（基于 Microsoft Edge Neural ReadAloud WebSocket 接口，v2 Sec-MS-GEC 协议）
- * 支持中文/英文多音色、0.5x~2.5x 语速、音调调节及音频缓存预加载。
+ * 支持中文/英文多音色、0.5x~2.5x 语速、音调调节、0%~200% 音量响度放大、断网自动重试及音频缓存预加载。
  */
 class EdgeNeuralTtsEngine(context: Context) {
 
@@ -39,6 +41,12 @@ class EdgeNeuralTtsEngine(context: Context) {
     @Volatile
     private var activePlayer: MediaPlayer? = null
 
+    @Volatile
+    private var activeEnhancer: LoudnessEnhancer? = null
+
+    @Volatile
+    private var currentVolumeBoostPercent: Int = 160
+
     private val activeWebSockets: MutableSet<WebSocket> =
         Collections.synchronizedSet(mutableSetOf<WebSocket>())
 
@@ -48,8 +56,44 @@ class EdgeNeuralTtsEngine(context: Context) {
         message: String
     ) : IllegalStateException(message)
 
+    companion object {
+        private val SPEAKABLE_CHAR_REGEX = Regex("""[\p{L}\p{N}]""")
+
+        fun hasSpeakableContent(text: String): Boolean {
+            return SPEAKABLE_CHAR_REGEX.containsMatchIn(text)
+        }
+    }
+
     /**
-     * 合成指定句子为本地 MP3 文件（可直接缓存供预加载复用）
+     * 实时调节当前正在播放的语音音量/响度增益（0..200%，无需中断当前句）
+     */
+    fun applyVolumePercent(volumePercent: Int) {
+        val clamped = volumePercent.coerceIn(0, 200)
+        currentVolumeBoostPercent = clamped
+        val mp = activePlayer ?: return
+        runCatching {
+            val linearVol = (clamped / 100f).coerceIn(0f, 1f)
+            mp.setVolume(linearVol, linearVol)
+            val gainMb = if (clamped > 100) {
+                // 100% -> 0mB，160% -> +720mB (+7.2dB)，200% -> +1200mB (+12dB，洪亮不破音)
+                (clamped - 100) * 12
+            } else {
+                0
+            }
+            if (gainMb > 0) {
+                val enhancer = activeEnhancer ?: LoudnessEnhancer(mp.audioSessionId).also {
+                    activeEnhancer = it
+                }
+                enhancer.setTargetGain(gainMb)
+                enhancer.enabled = true
+            } else {
+                activeEnhancer?.enabled = false
+            }
+        }
+    }
+
+    /**
+     * 合成指定句子为本地 MP3 文件（内置 2 次退避重试与缓存复用）
      */
     suspend fun synthesizeToFile(
         text: String,
@@ -58,33 +102,48 @@ class EdgeNeuralTtsEngine(context: Context) {
         speechPitch: Float
     ): Result<File> = withContext(Dispatchers.IO) {
         val cleanText = text.trim()
-        if (cleanText.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("空文本"))
+        if (cleanText.isEmpty() || !hasSpeakableContent(cleanText)) {
+            return@withContext Result.failure(IllegalArgumentException("无有效可朗读字符"))
         }
 
-        val cacheKey = sha256Hex("$voiceId|$speechRate|$speechPitch|$cleanText").take(24)
+        val cacheKey = sha256Hex("v2_loud|$voiceId|$speechRate|$speechPitch|$cleanText").take(24)
         val outFile = File(cacheDir, "$cacheKey.mp3")
         if (outFile.exists() && outFile.length() > 256) {
             return@withContext Result.success(outFile)
         }
 
-        runCatching {
-            withTimeout(18_000L) {
-                val mp3Bytes = fetchAudioBytesWithClockSkewRetry(cleanText, voiceId, speechRate, speechPitch)
-                if (mp3Bytes.size < 128) {
-                    throw IllegalStateException("在线语音返回音频为空")
+        val retryDelays = listOf(0L, 500L, 1200L)
+        var lastError: Throwable? = null
+
+        for (attempt in retryDelays.indices) {
+            val backoff = retryDelays[attempt]
+            if (backoff > 0) delay(backoff)
+
+            val attemptRes = runCatching {
+                withTimeout(15_000L) {
+                    val mp3Bytes = fetchAudioBytesWithClockSkewRetry(cleanText, voiceId, speechRate, speechPitch)
+                    if (mp3Bytes.size < 128) {
+                        throw IllegalStateException("在线语音返回音频为空")
+                    }
+                    outFile.writeBytes(mp3Bytes)
+                    trimCacheIfNeeded()
+                    outFile
                 }
-                outFile.writeBytes(mp3Bytes)
-                trimCacheIfNeeded()
-                outFile
             }
+            if (attemptRes.isSuccess) {
+                return@withContext attemptRes
+            }
+            lastError = attemptRes.exceptionOrNull()
         }
+
+        Result.failure(lastError ?: IllegalStateException("在线语音合成失败"))
     }
 
     /**
      * 播放已合成的本地 MP3 文件并挂起直到播放完毕或被取消
      */
-    suspend fun playAudioFile(file: File): Result<Unit> = withContext(Dispatchers.Main) {
+    suspend fun playAudioFile(file: File, volumePercent: Int): Result<Unit> = withContext(Dispatchers.Main) {
+        currentVolumeBoostPercent = volumePercent.coerceIn(0, 200)
         suspendCancellableCoroutine { cont ->
             stopPlayback()
             try {
@@ -97,11 +156,13 @@ class EdgeNeuralTtsEngine(context: Context) {
                     )
                     setDataSource(file.absolutePath)
                     setOnCompletionListener { player ->
+                        releaseEnhancer()
                         runCatching { player.release() }
                         if (activePlayer === player) activePlayer = null
                         if (cont.isActive) cont.resume(Result.success(Unit))
                     }
                     setOnErrorListener { player, what, extra ->
+                        releaseEnhancer()
                         runCatching { player.release() }
                         if (activePlayer === player) activePlayer = null
                         if (cont.isActive) {
@@ -110,9 +171,10 @@ class EdgeNeuralTtsEngine(context: Context) {
                         true
                     }
                     prepare()
-                    start()
                 }
                 activePlayer = mp
+                applyVolumePercent(currentVolumeBoostPercent)
+                mp.start()
 
                 cont.invokeOnCancellation {
                     stopPlayback()
@@ -124,7 +186,16 @@ class EdgeNeuralTtsEngine(context: Context) {
         }
     }
 
+    private fun releaseEnhancer() {
+        runCatching {
+            activeEnhancer?.enabled = false
+            activeEnhancer?.release()
+        }
+        activeEnhancer = null
+    }
+
     fun stopPlayback() {
+        releaseEnhancer()
         runCatching {
             activePlayer?.let { mp ->
                 if (mp.isPlaying) mp.stop()
@@ -206,9 +277,10 @@ class EdgeNeuralTtsEngine(context: Context) {
                 val pitchHz = ((speechPitch - 1.0f) * 50).toInt().coerceIn(-25, 25)
                 val pitchStr = if (pitchHz >= 0) "+${pitchHz}Hz" else "${pitchHz}Hz"
 
+                // SSML 层面适度提升人声响度 (+50%)，配合 LoudnessEnhancer 实现清晰洪亮输出
                 val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
                     "<voice name='${EdgeTtsDrm.toFullVoiceName(voiceId)}'>" +
-                    "<prosody pitch='$pitchStr' rate='$rateStr' volume='+0%'>" +
+                    "<prosody pitch='$pitchStr' rate='$rateStr' volume='+50%'>" +
                     EdgeTtsDrm.sanitizeTextForSsml(text) +
                     "</prosody></voice></speak>"
 

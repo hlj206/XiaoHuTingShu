@@ -50,10 +50,12 @@ data class TtsPlaybackState(
     val sentenceIndex: Int = 0,
     val totalSentences: Int = 0,
     val currentSentenceText: String = "",
+    val nextSentenceText: String = "",
     val engineType: TtsEngineType = TtsEngineType.ONLINE_NEURAL,
     val voiceId: String = "zh-CN-XiaoxiaoNeural",
     val speechRate: Float = 1.0f,
     val speechPitch: Float = 1.0f,
+    val volumeBoostPercent: Int = 160,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
     val sleepTimerRemainingSec: Int = 0,
     val statusMessage: String? = null

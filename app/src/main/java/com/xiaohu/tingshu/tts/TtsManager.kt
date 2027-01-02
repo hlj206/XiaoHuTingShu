@@ -38,7 +38,8 @@ class TtsManager(
             engineType = preferences.settings.value.ttsEngineType,
             voiceId = currentVoiceIdFor(preferences.settings.value.ttsEngineType),
             speechRate = preferences.settings.value.speechRate,
-            speechPitch = preferences.settings.value.speechPitch
+            speechPitch = preferences.settings.value.speechPitch,
+            volumeBoostPercent = preferences.settings.value.volumeBoostPercent
         )
     )
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
@@ -50,8 +51,11 @@ class TtsManager(
 
     private var focusRequest: AudioFocusRequest? = null
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            pause()
+        // 仅在用户主动关闭“与音乐共存”时才响应外部焦点丢失；默认共存模式下完全不受音乐软件影响
+        if (!preferences.settings.value.coexistWithMusic) {
+            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                pause()
+            }
         }
     }
 
@@ -91,10 +95,12 @@ class TtsManager(
                 sentenceIndex = safeStart,
                 totalSentences = segments.size,
                 currentSentenceText = segments[safeStart].text,
+                nextSentenceText = segments.getOrNull(safeStart + 1)?.text.orEmpty(),
                 engineType = settings.ttsEngineType,
                 voiceId = currentVoiceIdFor(settings.ttsEngineType),
                 speechRate = settings.speechRate,
                 speechPitch = settings.speechPitch,
+                volumeBoostPercent = settings.volumeBoostPercent,
                 statusMessage = null
             )
         }
@@ -135,7 +141,7 @@ class TtsManager(
         onlineEngine.stopAll()
         abandonAudioFocus()
         _state.update { it.copy(isPlaying = false, isBuffering = false) }
-        AudioPlaybackService.updateNotification(context, _state.value)
+        AudioPlaybackService.startOrUpdate(context, _state.value)
     }
 
     fun stop() {
@@ -153,8 +159,13 @@ class TtsManager(
                 launchPlaybackLoop(next)
             } else {
                 _state.update {
-                    it.copy(sentenceIndex = next, currentSentenceText = currentSegments[next].text)
+                    it.copy(
+                        sentenceIndex = next,
+                        currentSentenceText = currentSegments[next].text,
+                        nextSentenceText = currentSegments.getOrNull(next + 1)?.text.orEmpty()
+                    )
                 }
+                AudioPlaybackService.startOrUpdate(context, _state.value)
             }
         } else {
             scope.launch { advanceToChapter(cur.chapterIndex + 1, autoPlay = cur.isPlaying) }
@@ -169,8 +180,13 @@ class TtsManager(
             launchPlaybackLoop(prev)
         } else {
             _state.update {
-                it.copy(sentenceIndex = prev, currentSentenceText = currentSegments[prev].text)
+                it.copy(
+                    sentenceIndex = prev,
+                    currentSentenceText = currentSegments[prev].text,
+                    nextSentenceText = currentSegments.getOrNull(prev + 1)?.text.orEmpty()
+                )
             }
+            AudioPlaybackService.startOrUpdate(context, _state.value)
         }
     }
 
@@ -225,6 +241,48 @@ class TtsManager(
         }
     }
 
+    /**
+     * 设置小虎听书独立音量与响度增益（0..200%），立即生效于正在播报的音频
+     */
+    fun setVolumeBoostPercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 200)
+        preferences.update { it.copy(volumeBoostPercent = clamped) }
+        _state.update { it.copy(volumeBoostPercent = clamped) }
+        onlineEngine.applyVolumePercent(clamped)
+        if (_state.value.bookId > 0) {
+            AudioPlaybackService.syncSessionVolume(context, clamped)
+        }
+    }
+
+    /**
+     * 供蓝牙耳机/音量键按步进调节（每步 10%）
+     */
+    fun adjustVolumeByStep(deltaStep: Int) {
+        val next = (_state.value.volumeBoostPercent + deltaStep * 10).coerceIn(0, 200)
+        setVolumeBoostPercent(next)
+    }
+
+    fun setCoexistWithMusic(enabled: Boolean) {
+        preferences.update { it.copy(coexistWithMusic = enabled) }
+        if (enabled) {
+            abandonAudioFocus()
+        } else if (_state.value.isPlaying) {
+            requestAudioFocus()
+        }
+    }
+
+    fun setBluetoothControlPrefs(priorityControl: Boolean? = null, volumeForBook: Boolean? = null) {
+        preferences.update {
+            it.copy(
+                bluetoothPriorityControl = priorityControl ?: it.bluetoothPriorityControl,
+                bluetoothVolumeForBook = volumeForBook ?: it.bluetoothVolumeForBook
+            )
+        }
+        if (_state.value.bookId > 0) {
+            AudioPlaybackService.startOrUpdate(context, _state.value)
+        }
+    }
+
     fun setSleepTimer(option: SleepTimerOption) {
         cancelSleepTimer()
         _state.update {
@@ -255,6 +313,27 @@ class TtsManager(
         }
     }
 
+    /**
+     * 快捷将当前正在朗读的句子保存为书签（供锁屏页与通知栏调用）
+     */
+    fun quickAddBookmark(onDone: ((Boolean) -> Unit)? = null) {
+        val cur = _state.value
+        if (cur.bookId <= 0 || cur.currentSentenceText.isBlank()) {
+            onDone?.invoke(false)
+            return
+        }
+        scope.launch {
+            repository.addBookmark(
+                bookId = cur.bookId,
+                chapterIndex = cur.chapterIndex,
+                chapterTitle = cur.chapterTitle,
+                sentenceIndex = cur.sentenceIndex,
+                snippet = cur.currentSentenceText
+            )
+            onDone?.invoke(true)
+        }
+    }
+
     private fun cancelSleepTimer() {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
@@ -265,32 +344,45 @@ class TtsManager(
         systemEngine.stop()
         onlineEngine.stopAll()
 
-        requestAudioFocus()
+        // 仅在关闭混音共存时才申请系统音频焦点；默认共存模式下绝不打断音乐软件，也不被音乐软件打断
+        if (!preferences.settings.value.coexistWithMusic) {
+            requestAudioFocus()
+        }
         _state.update { it.copy(isPlaying = true, statusMessage = null) }
         AudioPlaybackService.startOrUpdate(context, _state.value)
 
         playJob = scope.launch {
             var idx = startIdx
-            var consecutiveOnlineFailures = 0
             var prefetchedNext: Pair<Int, Deferred<Result<File>>>? = null
 
             while (isActive && idx < currentSegments.size) {
                 val segment = currentSegments[idx]
+
+                // 过滤纯标点/无有效字符的句子，避免触发在线语音空音频误判失败
+                if (!EdgeNeuralTtsEngine.hasSpeakableContent(segment.text)) {
+                    idx++
+                    continue
+                }
+
                 val settings = preferences.settings.value
                 val engineType = _state.value.engineType
                 val voiceId = _state.value.voiceId
                 val rate = settings.speechRate
                 val pitch = settings.speechPitch
+                val volPercent = settings.volumeBoostPercent
+                val nextText = currentSegments.getOrNull(idx + 1)?.text.orEmpty()
 
                 _state.update {
                     it.copy(
                         isPlaying = true,
                         sentenceIndex = idx,
                         currentSentenceText = segment.text,
+                        nextSentenceText = nextText,
+                        volumeBoostPercent = volPercent,
                         isBuffering = engineType == TtsEngineType.ONLINE_NEURAL
                     )
                 }
-                AudioPlaybackService.updateNotification(context, _state.value)
+                AudioPlaybackService.startOrUpdate(context, _state.value)
 
                 // 保存进度到数据库
                 val bookId = _state.value.bookId
@@ -308,15 +400,19 @@ class TtsManager(
 
                 if (engineType == TtsEngineType.ONLINE_NEURAL) {
                     val audioResult: Result<File> = if (prefetchedNext?.first == idx) {
-                        prefetchedNext.second.await()
+                        val prefetched = prefetchedNext.second.await()
+                        // 若后台预加载因瞬间网络抖动失败，当前句再即时补拉一次
+                        if (prefetched.isSuccess) prefetched
+                        else onlineEngine.synthesizeToFile(segment.text, voiceId, rate, pitch)
                     } else {
                         onlineEngine.synthesizeToFile(segment.text, voiceId, rate, pitch)
                     }
 
-                    // 立即预加载下一句，减少句间停顿
-                    prefetchedNext = if (idx + 1 < currentSegments.size) {
-                        val nextSeg = currentSegments[idx + 1]
-                        (idx + 1) to async(Dispatchers.IO) {
+                    // 立即预加载下一有效句，减少句间停顿
+                    val nextSpeakableIdx = findNextSpeakableIndex(idx + 1)
+                    prefetchedNext = if (nextSpeakableIdx != null) {
+                        val nextSeg = currentSegments[nextSpeakableIdx]
+                        nextSpeakableIdx to async(Dispatchers.IO) {
                             onlineEngine.synthesizeToFile(nextSeg.text, voiceId, rate, pitch)
                         }
                     } else {
@@ -324,45 +420,36 @@ class TtsManager(
                     }
 
                     if (audioResult.isSuccess) {
-                        consecutiveOnlineFailures = 0
                         _state.update { it.copy(isBuffering = false, statusMessage = null) }
-                        val playRes = onlineEngine.playAudioFile(audioResult.getOrThrow())
+                        val playRes = onlineEngine.playAudioFile(
+                            file = audioResult.getOrThrow(),
+                            volumePercent = preferences.settings.value.volumeBoostPercent
+                        )
                         if (playRes.isFailure && isActive) {
                             _state.update { it.copy(statusMessage = playRes.exceptionOrNull()?.message) }
                         }
                     } else {
-                        consecutiveOnlineFailures++
                         _state.update { it.copy(isBuffering = false) }
                         val failure = audioResult.exceptionOrNull()
-                        Log.w("TtsManager", "在线拟真语音合成失败 (voice=$voiceId, count=$consecutiveOnlineFailures)", failure)
+                        Log.w("TtsManager", "在线拟真语音单句合成失败 (voice=$voiceId)，本句临时过渡，下一句继续使用在线语音", failure)
                         val rawMsg = failure?.message.orEmpty()
                         val shortReason = when {
-                            rawMsg.contains("HTTP 403") -> "HTTP 403"
-                            rawMsg.contains("imeout", ignoreCase = true) || rawMsg.contains("imed out", ignoreCase = true) -> "连接超时"
-                            rawMsg.contains("UnknownHost") || rawMsg.contains("Unable to resolve") -> "无法连接网络"
+                            rawMsg.contains("HTTP 403") -> "鉴权校验失败"
+                            rawMsg.contains("imeout", ignoreCase = true) || rawMsg.contains("imed out", ignoreCase = true) -> "网络超时"
+                            rawMsg.contains("UnknownHost") || rawMsg.contains("Unable to resolve") -> "网络暂不可达"
                             rawMsg.isNotBlank() -> rawMsg.take(24)
-                            else -> "未知原因"
+                            else -> "网络波动"
                         }
-                        // 在线语音不可用时自动优雅回退到系统离线 TTS，不打断听书
-                        val fallbackHint = if (consecutiveOnlineFailures >= 2) {
-                            "在线语音暂不可用（$shortReason），已自动切换为系统离线 TTS"
-                        } else {
-                            "在线语音缓冲失败（$shortReason），本句使用离线 TTS 播报"
-                        }
-                        _state.update { it.copy(statusMessage = fallbackHint) }
-                        if (consecutiveOnlineFailures >= 2) {
-                            _state.update {
-                                it.copy(
-                                    engineType = TtsEngineType.SYSTEM_OFFLINE,
-                                    voiceId = preferences.settings.value.systemVoiceName
-                                )
-                            }
+                        // 永不改写用户的 engineType！仅当前句临时离线过渡，下一句照常使用在线拟真语音
+                        _state.update {
+                            it.copy(statusMessage = "网络波动（$shortReason），本句临时过渡，下句自动恢复拟真语音")
                         }
                         systemEngine.speakAndWait(
                             text = segment.text,
                             speechRate = rate,
                             speechPitch = pitch,
-                            voiceName = preferences.settings.value.systemVoiceName
+                            voiceName = preferences.settings.value.systemVoiceName,
+                            volumePercent = preferences.settings.value.volumeBoostPercent.coerceAtMost(100)
                         )
                     }
                 } else {
@@ -371,7 +458,8 @@ class TtsManager(
                         text = segment.text,
                         speechRate = rate,
                         speechPitch = pitch,
-                        voiceName = voiceId
+                        voiceName = voiceId,
+                        volumePercent = volPercent.coerceAtMost(100)
                     )
                     if (res.isFailure && isActive) {
                         _state.update {
@@ -402,6 +490,15 @@ class TtsManager(
                 }
             }
         }
+    }
+
+    private fun findNextSpeakableIndex(fromIdx: Int): Int? {
+        for (i in fromIdx until currentSegments.size) {
+            if (EdgeNeuralTtsEngine.hasSpeakableContent(currentSegments[i].text)) {
+                return i
+            }
+        }
+        return null
     }
 
     private suspend fun advanceToChapter(nextChapterIndex: Int, autoPlay: Boolean) {
@@ -435,7 +532,8 @@ class TtsManager(
                     chapterTitle = nextChapter.title,
                     sentenceIndex = 0,
                     totalSentences = segs.size,
-                    currentSentenceText = segs.firstOrNull()?.text.orEmpty()
+                    currentSentenceText = segs.firstOrNull()?.text.orEmpty(),
+                    nextSentenceText = segs.getOrNull(1)?.text.orEmpty()
                 )
             }
         }

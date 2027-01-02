@@ -1,6 +1,7 @@
 package com.xiaohu.tingshu.tts
 
 import android.content.Context
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -51,7 +52,8 @@ class SystemTtsEngine(context: Context) {
         text: String,
         speechRate: Float,
         speechPitch: Float,
-        voiceName: String
+        voiceName: String,
+        volumePercent: Int = 100
     ): Result<Unit> {
         if (!awaitReady()) {
             return Result.failure(IllegalStateException("手机系统 TTS 引擎初始化失败，请检查系统文字转语音设置"))
@@ -67,6 +69,11 @@ class SystemTtsEngine(context: Context) {
             }
         } else {
             runCatching { engine.language = Locale.SIMPLIFIED_CHINESE }
+        }
+
+        val volumeFloat = (volumePercent / 100f).coerceIn(0f, 1f)
+        val params = Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volumeFloat)
         }
 
         val utteranceId = UUID.randomUUID().toString()
@@ -98,7 +105,7 @@ class SystemTtsEngine(context: Context) {
                 runCatching { engine.stop() }
             }
 
-            val res = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val res = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
             if (res != TextToSpeech.SUCCESS && cont.isActive) {
                 cont.resume(Result.failure(IllegalStateException("系统 TTS 无法启动朗读")))
             }

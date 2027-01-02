@@ -96,4 +96,20 @@ interface BookDao {
 
     @Delete
     suspend fun deleteBookmark(bookmark: BookmarkEntity)
+
+    // 批注
+    @Query("SELECT * FROM annotations WHERE bookId = :bookId ORDER BY chapterIndex ASC, sentenceIndex ASC, createdAt DESC")
+    fun observeAnnotations(bookId: Long): Flow<List<AnnotationEntity>>
+
+    @Query("SELECT * FROM annotations WHERE bookId = :bookId ORDER BY chapterIndex ASC, sentenceIndex ASC, createdAt ASC")
+    suspend fun getAnnotationsForBook(bookId: Long): List<AnnotationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAnnotation(annotation: AnnotationEntity): Long
+
+    @Update
+    suspend fun updateAnnotation(annotation: AnnotationEntity)
+
+    @Delete
+    suspend fun deleteAnnotation(annotation: AnnotationEntity)
 }

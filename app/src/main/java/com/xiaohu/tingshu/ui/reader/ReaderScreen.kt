@@ -1,14 +1,20 @@
 package com.xiaohu.tingshu.ui.reader
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -33,23 +39,33 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SlowMotionVideo
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -58,14 +74,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -82,10 +102,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.xiaohu.tingshu.data.local.AnnotationEntity
 import com.xiaohu.tingshu.data.local.BookEntity
 import com.xiaohu.tingshu.data.local.ChapterEntity
 import com.xiaohu.tingshu.data.local.ChapterSummary
@@ -103,6 +128,7 @@ import com.xiaohu.tingshu.tts.TtsManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 private enum class ReaderPanel {
     NONE, TOC, TTS, AUTO_SCROLL, APPEARANCE
@@ -118,11 +144,14 @@ fun ReaderScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by preferences.settings.collectAsState()
     val ttsState by ttsManager.state.collectAsState()
     val bookmarks by repository.observeBookmarks(bookId).collectAsState(initial = emptyList())
+    val annotations by repository.observeAnnotations(bookId).collectAsState(initial = emptyList())
 
     var book by remember { mutableStateOf<BookEntity?>(null) }
     var chapters by remember { mutableStateOf<List<ChapterSummary>>(emptyList()) }
@@ -135,6 +164,38 @@ fun ReaderScreen(
     var showControls by remember { mutableStateOf(false) }
     var activePanel by remember { mutableStateOf(ReaderPanel.NONE) }
     var isAutoScrolling by remember { mutableStateOf(false) }
+    var isTtsOptionsExpanded by remember { mutableStateOf(false) }
+
+    // 句子快捷菜单与批注编辑弹窗状态
+    var actionTargetSentence by remember { mutableStateOf<SentenceSegment?>(null) }
+    var editingAnnotationTarget by remember { mutableStateOf<AnnotationEntity?>(null) }
+    var creatingAnnotationSentence by remember { mutableStateOf<SentenceSegment?>(null) }
+    var annotationDraft by remember { mutableStateOf("") }
+
+    // 导出批注为本地文件（Markdown）
+    val exportMarkdownLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val b = book
+        if (uri != null && b != null) {
+            scope.launch {
+                val md = repository.formatAnnotationsAsMarkdown(b.title, annotations)
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(md.toByteArray(Charsets.UTF_8))
+                    }
+                }.onSuccess {
+                    snackbarHostState.showSnackbar("批注已成功导出保存")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("导出失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    val currentChapterAnnotationsBySentence = remember(annotations, currentChapterIndex) {
+        annotations.filter { it.chapterIndex == currentChapterIndex }.groupBy { it.sentenceIndex }
+    }
 
     val listState = rememberLazyListState()
     val sessionStartMs = remember { System.currentTimeMillis() }
@@ -158,7 +219,6 @@ fun ReaderScreen(
         currentChapter = ch
         sentences = ch?.let { SentenceSplitter.split(it.content) }.orEmpty()
 
-        // 恢复章节内滚动位置或回到顶部
         val savedBook = book
         if (savedBook != null && savedBook.currentChapterIndex == currentChapterIndex && savedBook.currentSentenceIndex > 0) {
             val targetIdx = (savedBook.currentSentenceIndex + 1).coerceIn(0, sentences.size)
@@ -167,7 +227,6 @@ fun ReaderScreen(
             listState.scrollToItem(0)
         }
 
-        // 记录进度
         repository.updateReadingProgress(
             bookId = bookId,
             chapterIndex = currentChapterIndex,
@@ -178,28 +237,28 @@ fun ReaderScreen(
         )
     }
 
-    // 3. 当听书在后台自动切章时，阅读器界面同步跟随切章
+    // 3. 后台听书切章时同步切换阅读页章节
     LaunchedEffect(ttsState.bookId, ttsState.chapterIndex, ttsState.isPlaying) {
         if (ttsState.bookId == bookId && ttsState.isPlaying && ttsState.chapterIndex != currentChapterIndex) {
             currentChapterIndex = ttsState.chapterIndex
         }
     }
 
-    // 4. 听书时自动平滑滚动到当前正在朗读的句子
+    // 4. 听书时自动平滑滚动到当前朗读句
     LaunchedEffect(ttsState.bookId, ttsState.chapterIndex, ttsState.sentenceIndex, ttsState.isPlaying) {
         if (ttsState.bookId == bookId &&
             ttsState.chapterIndex == currentChapterIndex &&
             ttsState.isPlaying &&
             pdfViewMode == PdfViewMode.TEXT_REFLOW
         ) {
-            val targetItem = ttsState.sentenceIndex + 1 // 0 为章节标题
+            val targetItem = ttsState.sentenceIndex + 1
             if (targetItem in 1..sentences.size) {
                 runCatching { listState.animateScrollToItem(targetItem, scrollOffset = -180) }
             }
         }
     }
 
-    // 5. 平滑自动滚动引擎（按帧平滑滚动，滚到底部自动切下一章）
+    // 5. 平滑自动滚动引擎
     LaunchedEffect(isAutoScrolling, settings.autoScrollSpeedPxPerSec, currentChapterIndex, pdfViewMode) {
         if (!isAutoScrolling || pdfViewMode != PdfViewMode.TEXT_REFLOW) return@LaunchedEffect
         val frameMs = 16L
@@ -219,14 +278,13 @@ fun ReaderScreen(
         }
     }
 
-    // 6. 显示听书状态提示（如在线语音自动切换离线回退等）
+    // 6. 状态提示
     LaunchedEffect(ttsState.statusMessage) {
         ttsState.statusMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
         }
     }
 
-    // 离开页面时累加阅读时长并保存当前位置
     DisposableEffect(bookId) {
         onDispose {
             val deltaSec = (System.currentTimeMillis() - sessionStartMs) / 1000L
@@ -258,7 +316,7 @@ fun ReaderScreen(
             .fillMaxSize()
             .background(bgColor)
     ) {
-        // 正文内容区：PDF 原版视图 vs 文本重排视图
+        // 正文内容区
         if (isPdfBook && pdfViewMode == PdfViewMode.ORIGINAL_PAGE && book != null) {
             PdfOriginalViewer(
                 filePath = book!!.filePath,
@@ -302,7 +360,6 @@ fun ReaderScreen(
                         )
                     }
             ) {
-                // 章节大标题
                 item(key = "chapter_header") {
                     Column(modifier = Modifier.padding(bottom = 18.dp)) {
                         Text(
@@ -314,26 +371,32 @@ fun ReaderScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${book?.title.orEmpty()} · 第 ${currentChapterIndex + 1}/${chapters.size.coerceAtLeast(1)} 章（长按任意句可从该句开始听书）",
+                            text = "${book?.title.orEmpty()} · 第 ${currentChapterIndex + 1}/${chapters.size.coerceAtLeast(1)} 章（长按任意句可点读 / 写批注）",
                             color = mutedColor,
                             fontSize = 11.sp
                         )
                     }
                 }
 
-                // 逐句渲染（支持高亮与长按点读）
                 itemsIndexed(sentences, key = { idx, _ -> "${currentChapterIndex}_$idx" }) { idx, seg ->
                     val isHighlighted = ttsState.bookId == bookId &&
                         ttsState.chapterIndex == currentChapterIndex &&
                         ttsState.sentenceIndex == idx &&
                         (ttsState.isPlaying || ttsState.currentSentenceText.isNotBlank())
+                    val segNotes = currentChapterAnnotationsBySentence[idx].orEmpty()
 
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 3.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (isHighlighted) highlightBg else Color.Transparent)
+                            .background(
+                                when {
+                                    isHighlighted -> highlightBg
+                                    segNotes.isNotEmpty() -> MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                                    else -> Color.Transparent
+                                }
+                            )
                             .pointerInput(idx, currentChapterIndex, book) {
                                 detectTapGestures(
                                     onTap = {
@@ -345,18 +408,8 @@ fun ReaderScreen(
                                         }
                                     },
                                     onLongPress = {
-                                        val b = book ?: return@detectTapGestures
-                                        val ch = currentChapter ?: return@detectTapGestures
                                         isAutoScrolling = false
-                                        ttsManager.startReading(
-                                            bookId = b.id,
-                                            bookTitle = b.title,
-                                            chapterIndex = currentChapterIndex,
-                                            chapterTitle = ch.title,
-                                            chapterContent = ch.content,
-                                            totalChapters = chapters.size.coerceAtLeast(1),
-                                            startSentenceIndex = idx
-                                        )
+                                        actionTargetSentence = seg
                                     }
                                 )
                             }
@@ -368,10 +421,45 @@ fun ReaderScreen(
                             fontSize = settings.fontSizeSp.sp,
                             lineHeight = (settings.fontSizeSp * settings.lineHeightMultiplier).sp
                         )
+                        // 展示该句关联的批注小气泡，点击可编辑
+                        if (segNotes.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            segNotes.forEach { note ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .padding(bottom = 3.dp)
+                                        .clickable {
+                                            editingAnnotationTarget = note
+                                            annotationDraft = note.noteContent
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.EditNote,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = note.noteContent,
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                // 章末翻章按钮
                 item(key = "chapter_footer") {
                     Spacer(Modifier.height(28.dp))
                     Row(
@@ -381,21 +469,17 @@ fun ReaderScreen(
                         TextButton(
                             onClick = { if (currentChapterIndex > 0) currentChapterIndex-- },
                             enabled = currentChapterIndex > 0
-                        ) {
-                            Text("上一章")
-                        }
+                        ) { Text("上一章") }
                         TextButton(
                             onClick = { if (currentChapterIndex + 1 < chapters.size) currentChapterIndex++ },
                             enabled = currentChapterIndex + 1 < chapters.size
-                        ) {
-                            Text("下一章")
-                        }
+                        ) { Text("下一章") }
                     }
                 }
             }
         }
 
-        // 顶部常驻极简页眉（未展开菜单时展示）
+        // 顶部极简页眉
         if (!showControls) {
             Row(
                 modifier = Modifier
@@ -422,7 +506,7 @@ fun ReaderScreen(
             }
         }
 
-        // 自动滚动运行中的右下角悬浮快速调速条
+        // 自动滚动运行中的右下角悬浮调速条
         if (isAutoScrolling && !showControls) {
             Surface(
                 modifier = Modifier
@@ -508,7 +592,6 @@ fun ReaderScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    // PDF 双模式切换按钮
                     if (isPdfBook) {
                         TextButton(onClick = {
                             val nextMode = if (pdfViewMode == PdfViewMode.TEXT_REFLOW) {
@@ -540,7 +623,6 @@ fun ReaderScreen(
                             )
                         }
                     }
-                    // 添加书签
                     IconButton(onClick = {
                         val ch = currentChapter ?: return@IconButton
                         val segIdx = if (ttsState.bookId == bookId) ttsState.sentenceIndex
@@ -570,7 +652,6 @@ fun ReaderScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    // 章节进度滑动条
                     if (chapters.size > 1) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TextButton(
@@ -598,7 +679,7 @@ fun ReaderScreen(
                     ) {
                         BottomActionItem(
                             icon = Icons.AutoMirrored.Rounded.List,
-                            label = "目录/书签",
+                            label = "目录/批注",
                             active = false,
                             onClick = { activePanel = ReaderPanel.TOC }
                         )
@@ -610,6 +691,8 @@ fun ReaderScreen(
                                 if (isPdfBook && pdfViewMode == PdfViewMode.ORIGINAL_PAGE) {
                                     pdfViewMode = PdfViewMode.TEXT_REFLOW
                                 }
+                                // 平时点开默认只展示第一段精简播放控制，上滑再展开完整设置
+                                isTtsOptionsExpanded = false
                                 activePanel = ReaderPanel.TTS
                             }
                         )
@@ -643,87 +726,439 @@ fun ReaderScreen(
         )
     }
 
-    // ========= 面板 1：目录与书签 =========
+    // ========= 句子长按快捷操作弹窗 =========
+    actionTargetSentence?.let { seg ->
+        AlertDialog(
+            onDismissRequest = { actionTargetSentence = null },
+            title = { Text("选中句子", fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = seg.text,
+                            fontSize = 13.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val b = book
+                                val ch = currentChapter
+                                actionTargetSentence = null
+                                if (b != null && ch != null) {
+                                    ttsManager.startReading(
+                                        bookId = b.id,
+                                        bookTitle = b.title,
+                                        chapterIndex = currentChapterIndex,
+                                        chapterTitle = ch.title,
+                                        chapterContent = ch.content,
+                                        totalChapters = chapters.size.coerceAtLeast(1),
+                                        startSentenceIndex = seg.index
+                                    )
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("从这句听", fontSize = 13.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                actionTargetSentence = null
+                                creatingAnnotationSentence = seg
+                                annotationDraft = ""
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("写批注", fontSize = 13.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val ch = currentChapter
+                                actionTargetSentence = null
+                                if (ch != null) {
+                                    scope.launch {
+                                        repository.addBookmark(bookId, currentChapterIndex, ch.title, seg.index, seg.text)
+                                        snackbarHostState.showSnackbar("已添加到书签")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("加书签")
+                        }
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(seg.text))
+                                actionTargetSentence = null
+                                scope.launch { snackbarHostState.showSnackbar("已复制原文") }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("复制原文")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionTargetSentence = null }) { Text("关闭") }
+            }
+        )
+    }
+
+    // ========= 新建/编辑批注弹窗 =========
+    if (creatingAnnotationSentence != null || editingAnnotationTarget != null) {
+        val quote = editingAnnotationTarget?.quoteText ?: creatingAnnotationSentence?.text.orEmpty()
+        AlertDialog(
+            onDismissRequest = {
+                creatingAnnotationSentence = null
+                editingAnnotationTarget = null
+            },
+            title = { Text(if (editingAnnotationTarget != null) "编辑批注" else "添加批注") },
+            text = {
+                Column {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "“$quote”",
+                            fontSize = 12.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = annotationDraft,
+                        onValueChange = { annotationDraft = it },
+                        placeholder = { Text("写下你的观点、启发或心得…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val note = annotationDraft.trim()
+                    if (note.isEmpty()) return@Button
+                    scope.launch {
+                        val editing = editingAnnotationTarget
+                        val creating = creatingAnnotationSentence
+                        if (editing != null) {
+                            repository.updateAnnotation(editing, note)
+                            snackbarHostState.showSnackbar("批注已更新")
+                        } else if (creating != null) {
+                            repository.addAnnotation(
+                                bookId = bookId,
+                                chapterIndex = currentChapterIndex,
+                                chapterTitle = currentChapter?.title ?: "第 ${currentChapterIndex + 1} 章",
+                                sentenceIndex = creating.index,
+                                quoteText = creating.text,
+                                noteContent = note
+                            )
+                            snackbarHostState.showSnackbar("批注已保存")
+                        }
+                        creatingAnnotationSentence = null
+                        editingAnnotationTarget = null
+                    }
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                Row {
+                    if (editingAnnotationTarget != null) {
+                        TextButton(onClick = {
+                            val target = editingAnnotationTarget!!
+                            scope.launch {
+                                repository.deleteAnnotation(target)
+                                snackbarHostState.showSnackbar("批注已删除")
+                            }
+                            editingAnnotationTarget = null
+                        }) {
+                            Text("删除", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    TextButton(onClick = {
+                        creatingAnnotationSentence = null
+                        editingAnnotationTarget = null
+                    }) { Text("取消") }
+                }
+            }
+        )
+    }
+
+    // ========= 面板 1：目录 / 书签 / 批注与导出 =========
     if (activePanel == ReaderPanel.TOC) {
         var tabIndex by remember { mutableIntStateOf(0) }
         ModalBottomSheet(onDismissRequest = { activePanel = ReaderPanel.NONE }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.75f)
+                    .fillMaxHeight(0.78f)
             ) {
                 TabRow(selectedTabIndex = tabIndex) {
-                    Tab(selected = tabIndex == 0, onClick = { tabIndex = 0 }, text = { Text("目录 (${chapters.size})") })
-                    Tab(selected = tabIndex == 1, onClick = { tabIndex = 1 }, text = { Text("书签 (${bookmarks.size})") })
+                    Tab(selected = tabIndex == 0, onClick = { tabIndex = 0 }, text = { Text("目录(${chapters.size})", fontSize = 13.sp) })
+                    Tab(selected = tabIndex == 1, onClick = { tabIndex = 1 }, text = { Text("书签(${bookmarks.size})", fontSize = 13.sp) })
+                    Tab(selected = tabIndex == 2, onClick = { tabIndex = 2 }, text = { Text("批注(${annotations.size})", fontSize = 13.sp) })
                 }
 
-                if (tabIndex == 0) {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(chapters, key = { it.id }) { ch ->
-                            val selected = ch.chapterIndex == currentChapterIndex
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        currentChapterIndex = ch.chapterIndex
-                                        if (isPdfBook) currentPdfPage = ch.pageNumber
-                                        activePanel = ReaderPanel.NONE
-                                        showControls = false
-                                    }
-                                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = ch.title,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            HorizontalDivider(thickness = 0.5.dp)
-                        }
-                    }
-                } else {
-                    if (bookmarks.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(Icons.Rounded.BookmarkBorder, contentDescription = null, modifier = Modifier.size(40.dp))
-                                Spacer(Modifier.height(8.dp))
-                                Text("暂无书签，点击阅读页右上角可随时添加")
-                            }
-                        }
-                    } else {
+                when (tabIndex) {
+                    0 -> {
                         LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(bookmarks, key = { it.id }) { bm ->
+                            items(chapters, key = { it.id }) { ch ->
+                                val selected = ch.chapterIndex == currentChapterIndex
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            currentChapterIndex = bm.chapterIndex
+                                            currentChapterIndex = ch.chapterIndex
+                                            if (isPdfBook) currentPdfPage = ch.pageNumber
                                             activePanel = ReaderPanel.NONE
                                             showControls = false
                                         }
-                                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                                        .padding(horizontal = 20.dp, vertical = 14.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(bm.chapterTitle, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(
-                                            bm.snippet,
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    Text(
+                                        text = ch.title,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                HorizontalDivider(thickness = 0.5.dp)
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        if (bookmarks.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Rounded.BookmarkBorder, contentDescription = null, modifier = Modifier.size(40.dp))
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("暂无书签，点击阅读页右上角或锁屏页可随时添加")
+                                }
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                items(bookmarks, key = { it.id }) { bm ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                currentChapterIndex = bm.chapterIndex
+                                                activePanel = ReaderPanel.NONE
+                                                showControls = false
+                                            }
+                                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(bm.chapterTitle, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                bm.snippet,
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = { scope.launch { repository.deleteBookmark(bm) } }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除书签")
+                                        }
                                     }
-                                    IconButton(onClick = { scope.launch { repository.deleteBookmark(bm) } }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除书签")
+                                    HorizontalDivider(thickness = 0.5.dp)
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // 批注导出操作栏
+                            if (annotations.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val b = book ?: return@OutlinedButton
+                                            val md = repository.formatAnnotationsAsMarkdown(b.title, annotations)
+                                            runCatching {
+                                                val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                                val safeTitle = b.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(30)
+                                                val outFile = File(exportDir, "${safeTitle}_批注.md")
+                                                outFile.writeText(md, Charsets.UTF_8)
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    outFile
+                                                )
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/markdown"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "《${b.title}》读书批注")
+                                                    putExtra(Intent.EXTRA_TEXT, md)
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(shareIntent, "分享批注到其他软件"))
+                                            }.onFailure { err ->
+                                                scope.launch { snackbarHostState.showSnackbar("分享失败：${err.message}") }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("分享", fontSize = 12.sp)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            val safeTitle = (book?.title ?: "小虎听书")
+                                                .replace(Regex("""[\\/:*?"<>|]"""), "_")
+                                                .take(30)
+                                            exportMarkdownLauncher.launch("${safeTitle}_批注.md")
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("导出文件", fontSize = 12.sp)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            val b = book ?: return@OutlinedButton
+                                            val md = repository.formatAnnotationsAsMarkdown(b.title, annotations)
+                                            clipboard.setText(AnnotatedString(md))
+                                            scope.launch { snackbarHostState.showSnackbar("已复制全部 ${annotations.size} 条批注") }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("复制全部", fontSize = 12.sp)
                                     }
                                 }
                                 HorizontalDivider(thickness = 0.5.dp)
+                            }
+
+                            if (annotations.isEmpty()) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(44.dp))
+                                        Spacer(Modifier.height(8.dp))
+                                        Text("暂无批注，长按正文任意句或在锁屏页即可记录观点")
+                                    }
+                                }
+                            } else {
+                                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                    items(annotations, key = { it.id }) { item ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    currentChapterIndex = item.chapterIndex
+                                                    activePanel = ReaderPanel.NONE
+                                                    showControls = false
+                                                }
+                                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    item.chapterTitle,
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Row {
+                                                    TextButton(
+                                                        onClick = {
+                                                            editingAnnotationTarget = item
+                                                            annotationDraft = item.noteContent
+                                                        },
+                                                        contentPadding = PaddingValues(horizontal = 8.dp)
+                                                    ) { Text("编辑", fontSize = 12.sp) }
+                                                    IconButton(
+                                                        onClick = { scope.launch { repository.deleteAnnotation(item) } },
+                                                        modifier = Modifier.size(32.dp)
+                                                    ) {
+                                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除批注", modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = item.quoteText,
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.padding(8.dp)
+                                                )
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                text = item.noteContent,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                        HorizontalDivider(thickness = 0.5.dp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -732,167 +1167,80 @@ fun ReaderScreen(
         }
     }
 
-    // ========= 面板 2：语音听书控制面板（离线 TTS + 在线拟真语音） =========
+    // ========= 面板 2：两段式语音听书控制面板 =========
+    // 第一段（默认）：仅显示精简播放控制（上一句/播放暂停/下一句/停止/快捷批注）
+    // 第二段（继续上滑或点击展开条）：展开引擎、音色、音量放大、音乐共存、蓝牙优先、锁屏页、语速、定时等全部选项
     if (activePanel == ReaderPanel.TTS) {
         val systemVoices = remember(ttsState.engineType) { ttsManager.getSystemVoices() }
         val voiceList = if (ttsState.engineType == TtsEngineType.ONLINE_NEURAL) OnlineVoices.presets else systemVoices
+        val ttsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-        ModalBottomSheet(onDismissRequest = { activePanel = ReaderPanel.NONE }) {
+        ModalBottomSheet(
+            onDismissRequest = {
+                activePanel = ReaderPanel.NONE
+                isTtsOptionsExpanded = false
+            },
+            sheetState = ttsSheetState
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pointerInput(isTtsOptionsExpanded) {
+                        var totalDrag = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { totalDrag = 0f },
+                            onVerticalDrag = { _, dragAmount ->
+                                totalDrag += dragAmount
+                                if (totalDrag < -36f && !isTtsOptionsExpanded) {
+                                    isTtsOptionsExpanded = true
+                                } else if (totalDrag > 70f && isTtsOptionsExpanded) {
+                                    isTtsOptionsExpanded = false
+                                }
+                            }
+                        )
+                    }
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp)
+                    .padding(bottom = 24.dp)
             ) {
+                // 第一段：精简播放控制区（平时点开只看到这里）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("小虎语音听书", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (isCurrentBookPlaying) "正在语音听书" else "语音听书控制",
+                        style = MaterialTheme.typography.titleMedium
+                    )
                     if (ttsState.isBuffering) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(6.dp))
                             Text("拟真语音合成中…", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                         }
-                    }
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                // 引擎模式切换：在线拟真语音 vs 系统离线 TTS
-                Text("语音引擎", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    TtsEngineType.entries.forEach { engine ->
-                        FilterChip(
-                            selected = ttsState.engineType == engine,
-                            onClick = { ttsManager.setEngineType(engine) },
-                            label = { Text(engine.displayName, fontSize = 13.sp) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // 音色选择
-                Text(
-                    if (ttsState.engineType == TtsEngineType.ONLINE_NEURAL) "拟真音色选择" else "手机离线语音包",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(6.dp))
-                if (voiceList.isEmpty()) {
-                    Text("将使用手机默认离线中文语音包", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        voiceList.forEach { voice ->
-                            FilterChip(
-                                selected = ttsState.voiceId == voice.id,
-                                onClick = { ttsManager.setVoice(voice) },
-                                label = { Text(voice.displayName, fontSize = 12.sp) }
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                // 语速调节 0.5x ~ 2.5x
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("朗读语速", fontSize = 13.sp)
-                    Text(
-                        "${String.format("%.1f", settings.speechRate)}x",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Slider(
-                    value = settings.speechRate,
-                    onValueChange = { ttsManager.setSpeechRate(it) },
-                    valueRange = 0.5f..2.5f,
-                    steps = 19
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    listOf(0.8f, 1.0f, 1.2f, 1.5f, 2.0f).forEach { preset ->
-                        TextButton(
-                            onClick = { ttsManager.setSpeechRate(preset) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                "${preset}x",
-                                fontSize = 12.sp,
-                                fontWeight = if (kotlin.math.abs(settings.speechRate - preset) < 0.05f) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-
-                // 音调调节
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("声音音调", fontSize = 13.sp)
-                    Text("${String.format("%.1f", settings.speechPitch)}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Slider(
-                    value = settings.speechPitch,
-                    onValueChange = { ttsManager.setSpeechPitch(it) },
-                    valueRange = 0.5f..1.5f,
-                    steps = 9
-                )
-
-                // 定时关闭
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("定时关闭", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (ttsState.sleepTimerRemainingSec > 0) {
-                        val m = ttsState.sleepTimerRemainingSec / 60
-                        val s = ttsState.sleepTimerRemainingSec % 60
-                        Spacer(Modifier.width(8.dp))
+                    } else {
                         Text(
-                            "剩余 %02d:%02d".format(m, s),
+                            text = "音量 ${settings.volumeBoostPercent}% · ${String.format("%.1f", settings.speechRate)}x",
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SleepTimerOption.entries.forEach { opt ->
-                        FilterChip(
-                            selected = ttsState.sleepTimerOption == opt,
-                            onClick = { ttsManager.setSleepTimer(opt) },
-                            label = { Text(opt.label, fontSize = 12.sp) }
-                        )
-                    }
+
+                if (ttsState.currentSentenceText.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = ttsState.currentSentenceText,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 Spacer(Modifier.height(14.dp))
 
-                // 播放控制主按钮组
+                // 精简播放控制主按钮组
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -941,6 +1289,243 @@ fun ReaderScreen(
                     IconButton(onClick = { ttsManager.stop() }) {
                         Icon(Icons.Rounded.Stop, contentDescription = "停止听书", modifier = Modifier.size(26.dp))
                     }
+
+                    IconButton(onClick = {
+                        val segIdx = if (ttsState.bookId == bookId) ttsState.sentenceIndex
+                        else (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
+                        val targetSeg = sentences.getOrNull(segIdx)
+                        if (targetSeg != null) {
+                            activePanel = ReaderPanel.NONE
+                            creatingAnnotationSentence = targetSeg
+                            annotationDraft = ""
+                        }
+                    }) {
+                        Icon(Icons.Rounded.EditNote, contentDescription = "批注当前句", modifier = Modifier.size(26.dp))
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // 上滑/点击展开更多设置的显式触发条
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { isTtsOptionsExpanded = !isTtsOptionsExpanded }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            if (isTtsOptionsExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isTtsOptionsExpanded) "向下滑动或点击收起更多设置" else "继续往上拨展开音色、音量与蓝牙设置",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                // 第二段：继续上滑或点击展开后显示的完整选项区
+                AnimatedVisibility(
+                    visible = isTtsOptionsExpanded,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(top = 14.dp)
+                    ) {
+                        // 1. 独立音量与响度增益放大（0% ~ 200%）
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("听书音量放大", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                            Text(
+                                "${settings.volumeBoostPercent}%" + if (settings.volumeBoostPercent > 100) "（已增强）" else "",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Slider(
+                            value = settings.volumeBoostPercent.toFloat(),
+                            onValueChange = { ttsManager.setVolumeBoostPercent(it.toInt()) },
+                            valueRange = 0f..200f,
+                            steps = 19
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            listOf(100, 140, 160, 180, 200).forEach { pct ->
+                                TextButton(
+                                    onClick = { ttsManager.setVolumeBoostPercent(pct) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        "$pct%",
+                                        fontSize = 12.sp,
+                                        fontWeight = if (settings.volumeBoostPercent == pct) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
+
+                        // 2. 语音引擎与音色
+                        Text("语音引擎", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            TtsEngineType.entries.forEach { engine ->
+                                FilterChip(
+                                    selected = ttsState.engineType == engine,
+                                    onClick = { ttsManager.setEngineType(engine) },
+                                    label = { Text(engine.displayName, fontSize = 13.sp) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            if (ttsState.engineType == TtsEngineType.ONLINE_NEURAL) "拟真音色选择" else "手机离线语音包",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        if (voiceList.isEmpty()) {
+                            Text("将使用手机默认离线中文语音包", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                voiceList.forEach { voice ->
+                                    FilterChip(
+                                        selected = ttsState.voiceId == voice.id,
+                                        onClick = { ttsManager.setVoice(voice) },
+                                        label = { Text(voice.displayName, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // 3. 语速与音调
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("朗读语速", fontSize = 13.sp)
+                            Text(
+                                "${String.format("%.1f", settings.speechRate)}x",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Slider(
+                            value = settings.speechRate,
+                            onValueChange = { ttsManager.setSpeechRate(it) },
+                            valueRange = 0.5f..2.5f,
+                            steps = 19
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("声音音调", fontSize = 13.sp)
+                            Text("${String.format("%.1f", settings.speechPitch)}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Slider(
+                            value = settings.speechPitch,
+                            onValueChange = { ttsManager.setSpeechPitch(it) },
+                            valueRange = 0.5f..1.5f,
+                            steps = 9
+                        )
+
+                        // 4. 定时关闭
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("定时关闭", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (ttsState.sleepTimerRemainingSec > 0) {
+                                val m = ttsState.sleepTimerRemainingSec / 60
+                                val s = ttsState.sleepTimerRemainingSec % 60
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "剩余 %02d:%02d".format(m, s),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SleepTimerOption.entries.forEach { opt ->
+                                FilterChip(
+                                    selected = ttsState.sleepTimerOption == opt,
+                                    onClick = { ttsManager.setSleepTimer(opt) },
+                                    label = { Text(opt.label, fontSize = 12.sp) }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), thickness = 0.5.dp)
+
+                        // 5. 跑步听书与蓝牙专属控制开关
+                        SettingSwitchRow(
+                            title = "与音乐软件混音共存",
+                            subtitle = "其他音乐 App 切歌/播放/暂停时，不打断小虎听书",
+                            checked = settings.coexistWithMusic,
+                            onCheckedChange = { ttsManager.setCoexistWithMusic(it) }
+                        )
+                        SettingSwitchRow(
+                            title = "蓝牙耳机优先控制小虎听书",
+                            subtitle = "与音乐软件同开时，蓝牙播放/切歌键优先控制小虎听书",
+                            checked = settings.bluetoothPriorityControl,
+                            onCheckedChange = { ttsManager.setBluetoothControlPrefs(priorityControl = it) }
+                        )
+                        SettingSwitchRow(
+                            title = "蓝牙音量键优先调听书音量",
+                            subtitle = "按蓝牙音量 +/- 独立调节听书声音(0%~200%)，不改音乐音量",
+                            checked = settings.bluetoothVolumeForBook,
+                            onCheckedChange = { ttsManager.setBluetoothControlPrefs(volumeForBook = it) }
+                        )
+                        SettingSwitchRow(
+                            title = "息屏点亮显示锁屏听书页",
+                            subtitle = "点亮屏幕即可看两行朗读句、播放暂停及一键书签/批注",
+                            checked = settings.lockScreenEnabled,
+                            onCheckedChange = { enabled -> preferences.update { it.copy(lockScreenEnabled = enabled) } }
+                        )
+                    }
                 }
             }
         }
@@ -964,10 +1549,7 @@ fun ReaderScreen(
                 )
                 Spacer(Modifier.height(16.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("滚动速度", fontSize = 14.sp)
                     Text(
                         "${settings.autoScrollSpeedPxPerSec.toInt()} px/秒",
@@ -977,16 +1559,11 @@ fun ReaderScreen(
                 }
                 Slider(
                     value = settings.autoScrollSpeedPxPerSec,
-                    onValueChange = { speed ->
-                        preferences.update { it.copy(autoScrollSpeedPxPerSec = speed) }
-                    },
+                    onValueChange = { speed -> preferences.update { it.copy(autoScrollSpeedPxPerSec = speed) } },
                     valueRange = 15f..260f
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("慢速" to 35f, "舒适" to 65f, "中速" to 110f, "快速" to 180f).forEach { (label, spd) ->
                         FilterChip(
                             selected = kotlin.math.abs(settings.autoScrollSpeedPxPerSec - spd) < 12f,
@@ -1040,10 +1617,7 @@ fun ReaderScreen(
 
                 Text("背景主题", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ReaderTheme.entries.forEach { t ->
                         val selected = settings.theme == t
                         Box(
@@ -1097,6 +1671,28 @@ fun ReaderScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 15.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
